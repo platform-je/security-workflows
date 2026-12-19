@@ -65,7 +65,11 @@ def instruction(created_by):
 
 
 def analyze(report, base_ids):
-    """Cuenta vulnerabilidades únicas por origen (imagen base o layers propios) y por layer propio."""
+    """Cuenta CVE únicos por origen (imagen base o layers propios) y por layer propio.
+
+    Un CVE que afecta a varios paquetes cuenta una sola vez dentro de cada origen,
+    igual que Amazon Inspector, que genera un hallazgo por CVE y no por paquete.
+    """
     metadata = report.get("Metadata") or {}
     diff_ids = metadata.get("DiffIDs") or []
     history = [h.get("created_by", "") for h in (metadata.get("ImageConfig") or {}).get("history", [])
@@ -79,16 +83,14 @@ def analyze(report, base_ids):
     per_layer, seen = {}, set()
     for result in report.get("Results") or []:
         for vuln in result.get("Vulnerabilities") or []:
-            key = (vuln["VulnerabilityID"], vuln["PkgName"], vuln.get("InstalledVersion"))
-            if key in seen:
-                continue
-            seen.add(key)
-            severity = vuln["Severity"].lower()
+            cve, severity = vuln["VulnerabilityID"], vuln["Severity"].lower()
             layer = (vuln.get("Layer") or {}).get("DiffID")
-            if layer in base:
-                groups["base"][severity] += 1
-            else:
-                groups["layers"][severity] += 1
+            group = "base" if layer in base else "layers"
+            if (group, cve) not in seen:
+                seen.add((group, cve))
+                groups[group][severity] += 1
+            if group == "layers" and (layer, cve) not in seen:
+                seen.add((layer, cve))
                 name = instruction(created_by.get(layer, "")) or "layer sin instrucción conocida"
                 per_layer.setdefault(name, Counter())[severity] += 1
     return {"groups": groups, "per_layer": per_layer, "classified": is_prefix}

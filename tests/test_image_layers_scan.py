@@ -39,7 +39,16 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(dict(result["groups"]["layers"]), {"high": 1, "critical": 1})
         self.assertEqual(list(result["per_layer"]), ["RUN npm install --production"])
 
-    def test_unknown_base_counts_everything_as_dockerfile_layers(self):
+    def test_a_cve_in_several_packages_counts_once_per_origin(self):
+        result = analyze(report([
+            vuln("CVE-1", "busybox", "HIGH", "sha256:base"),
+            vuln("CVE-1", "busybox-binsh", "HIGH", "sha256:base"),
+            vuln("CVE-1", "ssl_client", "HIGH", "sha256:base"),
+            vuln("CVE-1", "busybox-static", "HIGH", "sha256:app"),
+        ]), ["sha256:base"])
+        self.assertEqual(dict(result["groups"]["base"]), {"high": 1})
+        self.assertEqual(dict(result["groups"]["layers"]), {"high": 1})
+
         for base_ids in ([], ["sha256:otra"]):
             result = analyze(report([vuln("CVE-1", "zlib", "CRITICAL", "sha256:base")]), base_ids)
             self.assertFalse(result["classified"])
