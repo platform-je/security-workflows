@@ -99,17 +99,17 @@ def worse(before, after):
             for g in GROUPS for s in SEVERITIES if after["groups"][g][s] > before["groups"][g][s]]
 
 
-def section(path, image, before, after, verdict):
+def section(path, image, before, after, verdict, baseline=True):
     lines = [f"### `{path}`: {verdict}", ""]
     if after is None:
         return lines
-    zero = {"groups": {name: Counter() for name in GROUPS}}
-    before = before or zero
+    before = before or {"groups": {name: Counter() for name in GROUPS}}
     lines += ["| Origen | Críticas (antes → PR) | Altas (antes → PR) |", "| --- | --- | --- |"]
     for group, label in GROUPS.items():
         if group == "base" and image:
             label = f"{label} `{image}`"
-        cells = [f"{before['groups'][group][s]} → {after['groups'][group][s]}" for s in SEVERITIES]
+        cells = [f"{before['groups'][group][s] if baseline else 'sin dato'} → {after['groups'][group][s]}"
+                 for s in SEVERITIES]
         lines.append(f"| {label} | {cells[0]} | {cells[1]} |")
     if not after["classified"]:
         lines += ["", "No se pudo separar la imagen base; todo se cuenta como layers del Dockerfile."]
@@ -161,7 +161,8 @@ def main():
 
         if baseline_error:
             print(f"::warning file={path}::No se pudo construir la rama base: {baseline_error}")
-            lines += section(path, image, None, after, "informativo, no se pudo construir la rama base para comparar")
+            lines += section(path, image, None, after, "informativo, no se pudo construir la rama base para comparar",
+                             baseline=False)
             continue
         regressions = worse(before or {"groups": {name: Counter() for name in GROUPS}}, after)
         if regressions:
