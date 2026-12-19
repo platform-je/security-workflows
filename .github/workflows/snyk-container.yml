@@ -1,0 +1,53 @@
+# Workflow requerido por un ruleset de la organización: corre en los PRs de
+# todos los repos sin que cada repo tenga que copiarlo.
+#
+# GitHub ignora los filtros (paths, branches, types) en los workflows
+# requeridos, así que el script decide por sí mismo si hay algo que escanear.
+name: Snyk Container
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  base-image:
+    name: Base image scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      SNYK_API: ${{ vars.SNYK_API }}
+      SNYK_CFG_ORG: ${{ vars.SNYK_ORG }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+    steps:
+      - name: Checkout del repo evaluado
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Traer el commit base
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+
+      - name: Checkout de los scripts centrales
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: platform-je/security-workflows
+          ref: main
+          path: .security-workflows
+          persist-credentials: false
+
+      - name: Instalar la CLI de Snyk
+        run: |
+          curl -sSfL -o snyk https://downloads.snyk.io/cli/stable/snyk-linux
+          curl -sSfL -o snyk.sha256 https://downloads.snyk.io/cli/stable/snyk-linux.sha256
+          sed -i 's/snyk-linux/snyk/' snyk.sha256
+          sha256sum -c snyk.sha256
+          chmod +x snyk
+          sudo mv snyk /usr/local/bin/snyk
+          rm snyk.sha256
+
+      - name: Comparar la imagen base contra la rama base
+        run: python3 .security-workflows/scripts/base_image_scan.py
