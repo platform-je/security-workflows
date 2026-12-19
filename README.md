@@ -4,11 +4,16 @@ Workflows de seguridad que un ruleset de la organización exige en los PRs de to
 
 ## Workflows
 
-| Workflow | Qué revisa | Cuándo falla |
-| --- | --- | --- |
-| `snyk-container.yml` | La imagen base de la última etapa de cada Dockerfile | El PR cambia la imagen base y la nueva tiene más vulnerabilidades críticas o altas que la anterior. Un Dockerfile nuevo se compara contra cero. |
+`container-security.yml` tiene dos jobs, y cada uno es un check del PR:
 
-Si el PR no cambia la imagen base, el check pasa sin escanear. Las dependencias y el código los cubren los checks nativos de Snyk (`security/snyk` y `code/snyk`).
+| Job | Qué revisa | Cuándo falla |
+| --- | --- | --- |
+| Base image scan (Snyk) | La imagen base de la última etapa de cada Dockerfile, sin construir nada | El PR cambia la imagen base y la nueva tiene más vulnerabilidades críticas o altas que la anterior |
+| Image layers scan (Trivy) | La imagen construida, separando la imagen base de los layers que agrega el Dockerfile | Alguno de los dos grupos tiene más críticas o altas que en la rama base |
+
+En ambos jobs un Dockerfile nuevo se compara contra cero. El job de Trivy solo construye cuando el PR cambia archivos del contexto de build, que es la carpeta del Dockerfile. Si la imagen no se puede construir, el job avisa y no bloquea.
+
+Las dependencias y el código los cubren los checks nativos de Snyk (`security/snyk` y `code/snyk`).
 
 ## Configuración en la organización
 
@@ -20,8 +25,9 @@ Si el PR no cambia la imagen base, el check pasa sin escanear. Las dependencias 
 
 ## Límites conocidos
 
-- Solo se escanea la imagen base, no la imagen construida.
-- La imagen debe poder descargarse sin credenciales desde el runner.
+- El contexto de build siempre es la carpeta del Dockerfile, sin argumentos ni secrets de build.
+- Las imágenes base deben poder descargarse sin credenciales desde el runner.
+- Trivy aproxima lo que mostrará Amazon Inspector, pero las listas no son idénticas.
 - Los PRs desde forks no reciben el secret, así que fallan si cambian la imagen base.
 
 ## Pruebas

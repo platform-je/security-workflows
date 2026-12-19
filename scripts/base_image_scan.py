@@ -74,6 +74,15 @@ def scan(image, cache={}):
     return cache[image]
 
 
+def publish(lines):
+    """Imprime el resumen y lo deja en la página del job."""
+    summary = "\n".join(lines) + "\n"
+    print(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+            handle.write(summary)
+
+
 def main():
     base_sha = os.environ.get("BASE_SHA", "")
     dockerfiles = [p for p in git("ls-files").stdout.splitlines() if is_dockerfile(p)]
@@ -120,11 +129,7 @@ def main():
         lines += [f"| `{p}` | {f'`{b}`' if b else 'no existía'} | {f'`{h}`' if h else 'n/a'} | {r} |" for p, b, h, r in rows]
     else:
         lines.append("El repo no tiene Dockerfiles; no hay nada que escanear.")
-    summary = "\n".join(lines) + "\n"
-    print(summary)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
-            handle.write(summary)
+    publish(lines)
     return 1 if failed else 0
 
 
