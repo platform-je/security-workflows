@@ -20,6 +20,8 @@ jobs:
     name: Base image scan (Snyk)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      comment: ${{ steps.scan.outputs.comment }}
     env:
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
       SNYK_API: ${{ vars.SNYK_API }}
@@ -52,6 +54,7 @@ jobs:
           rm snyk.sha256
 
       - name: Comparar la imagen base contra la rama base
+        id: scan
         run: python3 .security-workflows/scripts/base_image_scan.py
 
   # Este job construye el Dockerfile del PR, así que no recibe ningún secret.
@@ -59,6 +62,8 @@ jobs:
     name: Image layers scan (Trivy)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      comment: ${{ steps.scan.outputs.comment }}
     env:
       TRIVY_VERSION: 0.77.0
       TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
@@ -87,4 +92,46 @@ jobs:
           rm trivy.tar.gz
 
       - name: Construir la imagen y comparar por layer contra la rama base
+        id: scan
         run: python3 .security-workflows/scripts/image_layers_scan.py
+
+  # Único job con permiso de escritura. No hace checkout ni ejecuta código del PR:
+  # solo publica el texto que dejaron los dos escaneos.
+  comment:
+    name: PR comment
+    needs: [base-image, image-layers]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Publicar o actualizar el comentario del PR
+        # Los PRs desde forks reciben un token de solo lectura; ahí el comentario se omite.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNYK_COMMENT: ${{ needs.base-image.outputs.comment }}
+          TRIVY_COMMENT: ${{ needs.image-layers.outputs.comment }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          marker='<!-- container-security -->'
+          {
+            echo "$marker"
+            echo '## Seguridad de contenedores'
+            echo
+            echo "$SNYK_COMMENT" | base64 -d
+            echo
+            echo "$TRIVY_COMMENT" | base64 -d
+            echo
+            echo "[Ver el detalle completo en la ejecución]($RUN_URL)"
+          } > comment.md
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md --silent
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@comment.md --silent
+          fi

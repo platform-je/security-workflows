@@ -12,7 +12,8 @@ import re
 import subprocess
 import sys
 
-SEVERITIES = ("critical", "high")
+from report import COMMENT_ROWS, SEVERITIES, SUMMARY_ROWS, count, emit_comment, new_vulns, publish
+
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
 ARG_RE = re.compile(r"\$\{(\w+)(?::-([^}]*))?\}|\$(\w+)")
 
@@ -56,8 +57,27 @@ def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True)
 
 
+def parse_snyk(data):
+    """Vulnerabilidades únicas críticas y altas de un resultado de `snyk container test --json`."""
+    unique = {}
+    for vuln in data["vulnerabilities"]:
+        if vuln.get("severity") in SEVERITIES and vuln["id"] not in unique:
+            cves = (vuln.get("identifiers") or {}).get("CVE") or []
+            unique[vuln["id"]] = {
+                "key": vuln["id"],
+                "severity": vuln["severity"],
+                "id": cves[0] if cves else vuln["id"],
+                "url": f"https://security.snyk.io/vuln/{vuln['id']}",
+                "title": vuln.get("title"),
+                "package": vuln.get("packageName") or vuln.get("name") or "",
+                "version": vuln.get("version"),
+                "fixed": vuln.get("nearestFixedInVersion") or ", ".join(vuln.get("fixedIn") or []),
+            }
+    return list(unique.values())
+
+
 def scan(image, cache={}):
-    """Cuenta vulnerabilidades únicas críticas y altas del sistema operativo de la imagen."""
+    """Vulnerabilidades críticas y altas del sistema operativo de la imagen."""
     if image not in cache:
         result = subprocess.run(
             ["snyk", "container", "test", image, "--json", "--exclude-app-vulns"],
@@ -69,24 +89,22 @@ def scan(image, cache={}):
             data = {"error": (result.stderr or result.stdout).strip()[:500]}
         if result.returncode not in (0, 1) or "vulnerabilities" not in data:
             raise RuntimeError(f"Snyk no pudo escanear {image}: {data.get('error', 'sin detalle')}")
-        unique = {v["id"]: v["severity"] for v in data["vulnerabilities"]}
-        cache[image] = {s: sum(1 for sev in unique.values() if sev == s) for s in SEVERITIES}
+        cache[image] = parse_snyk(data)
     return cache[image]
 
 
-def publish(lines):
-    """Imprime el resumen y lo deja en la página del job."""
-    summary = "\n".join(lines) + "\n"
-    print(summary)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
-            handle.write(summary)
+def render(results, limit, collapsed):
+    lines = []
+    for path, change, verdict, introduced in results:
+        lines.append(f"- `{path}`: {change}. **{verdict}**")
+        lines += new_vulns(introduced, limit, collapsed)
+    return lines or ["El repo no tiene Dockerfiles; no hay nada que escanear."]
 
 
 def main():
     base_sha = os.environ.get("BASE_SHA", "")
     dockerfiles = [p for p in git("ls-files").stdout.splitlines() if is_dockerfile(p)]
-    rows, failed = [], False
+    results, failed = [], False
 
     for path in dockerfiles:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -95,41 +113,42 @@ def main():
         base_image = final_base_image(before.stdout) if before and before.returncode == 0 else None
 
         if head_image is None:
-            rows.append((path, base_image, head_image, "Omitido: sin imagen base escaneable"))
+            results.append((path, "sin imagen base escaneable", "Omitido", []))
             continue
         if head_image == base_image:
-            rows.append((path, base_image, head_image, "Pasa: imagen base sin cambios"))
+            results.append((path, f"imagen base sin cambios (`{head_image}`)", "Pasa", []))
             continue
+        change = f"`{base_image}` → `{head_image}`" if base_image else f"Dockerfile nuevo con `{head_image}`"
 
         if not os.environ.get("SNYK_TOKEN"):
             print(f"::error file={path}::Falta el secret SNYK_TOKEN para escanear {head_image}")
-            rows.append((path, base_image, head_image, "Falla: sin token de Snyk"))
+            results.append((path, change, "Falla: sin token de Snyk", []))
             failed = True
             continue
         try:
             head = scan(head_image)
-            base = scan(base_image) if base_image else dict.fromkeys(SEVERITIES, 0)
+            base = scan(base_image) if base_image else []
         except RuntimeError as error:
             print(f"::error file={path}::{error}")
-            rows.append((path, base_image, head_image, "Falla: error al escanear"))
+            results.append((path, change, "Falla: error al escanear", []))
             failed = True
             continue
 
-        detail = ", ".join(f"{s} {base[s]} → {head[s]}" for s in SEVERITIES)
-        if any(head[s] > base[s] for s in SEVERITIES):
+        before_count, after_count = count(base), count(head)
+        detail = ", ".join(f"{label} {before_count[s]} → {after_count[s]}"
+                           for s, label in zip(SEVERITIES, ("críticas", "altas")))
+        known = {v["key"] for v in base}
+        introduced = [v for v in head if v["key"] not in known]
+        if any(after_count[s] > before_count[s] for s in SEVERITIES):
             print(f"::error file={path}::{head_image} empeora la imagen base ({detail})")
-            rows.append((path, base_image, head_image, f"Falla: {detail}"))
+            results.append((path, change, f"Falla: {detail}", introduced))
             failed = True
         else:
-            rows.append((path, base_image, head_image, f"Pasa: {detail}"))
+            results.append((path, change, f"Pasa: {detail}", []))
 
-    lines = ["## Snyk Container: imagen base", ""]
-    if rows:
-        lines += ["| Dockerfile | Rama base | PR | Resultado |", "| --- | --- | --- | --- |"]
-        lines += [f"| `{p}` | {f'`{b}`' if b else 'no existía'} | {f'`{h}`' if h else 'n/a'} | {r} |" for p, b, h, r in rows]
-    else:
-        lines.append("El repo no tiene Dockerfiles; no hay nada que escanear.")
-    publish(lines)
+    verdict = "falla" if failed else "pasa"
+    publish([f"## Imagen base, sin construir (Snyk): {verdict}", "", *render(results, SUMMARY_ROWS, True)])
+    emit_comment([f"### Imagen base, sin construir (Snyk): {verdict}", "", *render(results, COMMENT_ROWS, False)])
     return 1 if failed else 0
 
 

@@ -12,14 +12,14 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 
-from base_image_scan import SEVERITIES, final_base_image, git, is_dockerfile, publish
+from base_image_scan import final_base_image, git, is_dockerfile
+from report import COMMENT_ROWS, SEVERITIES, SUMMARY_ROWS, count, emit_comment, new_vulns, publish
 
 BUILD_TIMEOUT = 900
 SCAN_TIMEOUT = 900
 GROUPS = {"base": "Imagen base", "layers": "Layers del Dockerfile"}
-LABELS = {"critical": "Críticas", "high": "Altas"}
+EMPTY = {"vulns": {}, "classified": True}
 
 
 def run(command, timeout=None, stdin=None):
@@ -60,12 +60,12 @@ def scan(tag):
 def instruction(created_by):
     """Deja la instrucción del Dockerfile legible para la tabla."""
     text = created_by.replace("/bin/sh -c #(nop) ", "").replace("/bin/sh -c ", "").replace("# buildkit", "")
-    text = " ".join(text.split()).replace("|", "\\|")
+    text = " ".join(text.split())
     return text if len(text) <= 90 else text[:87] + "..."
 
 
 def analyze(report, base_ids):
-    """Cuenta CVE únicos por origen (imagen base o layers propios) y por layer propio.
+    """Vulnerabilidades por origen: imagen base o layer que agrega el Dockerfile.
 
     Un CVE que afecta a varios paquetes cuenta una sola vez dentro de cada origen,
     igual que Amazon Inspector, que genera un hallazgo por CVE y no por paquete.
@@ -79,46 +79,59 @@ def analyze(report, base_ids):
     is_prefix = bool(base_ids) and diff_ids[:len(base_ids)] == base_ids
     base = set(base_ids) if is_prefix else set()
 
-    groups = {name: Counter() for name in GROUPS}
-    per_layer, seen = {}, set()
+    vulns = {}
     for result in report.get("Results") or []:
         for vuln in result.get("Vulnerabilities") or []:
-            cve, severity = vuln["VulnerabilityID"], vuln["Severity"].lower()
             layer = (vuln.get("Layer") or {}).get("DiffID")
             group = "base" if layer in base else "layers"
-            if (group, cve) not in seen:
-                seen.add((group, cve))
-                groups[group][severity] += 1
-            if group == "layers" and (layer, cve) not in seen:
-                seen.add((layer, cve))
-                name = instruction(created_by.get(layer, "")) or "layer sin instrucción conocida"
-                per_layer.setdefault(name, Counter())[severity] += 1
-    return {"groups": groups, "per_layer": per_layer, "classified": is_prefix}
+            origin = GROUPS["base"] if group == "base" else (
+                f"`{instruction(created_by.get(layer, ''))}`" if created_by.get(layer) else "layer sin instrucción conocida")
+            record = vulns.setdefault((group, vuln["VulnerabilityID"]), {
+                "group": group,
+                "severity": vuln["Severity"].lower(),
+                "id": vuln["VulnerabilityID"],
+                "url": vuln.get("PrimaryURL"),
+                "title": vuln.get("Title"),
+                "packages": [],
+                "version": vuln.get("InstalledVersion"),
+                "fixed": vuln.get("FixedVersion"),
+                "origin": origin,
+            })
+            if vuln["PkgName"] not in record["packages"]:
+                record["packages"].append(vuln["PkgName"])
+    for record in vulns.values():
+        names = record["packages"]
+        record["package"] = ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else "")
+    return {"vulns": vulns, "classified": is_prefix}
+
+
+def group_count(analysis, group):
+    return count([v for v in analysis["vulns"].values() if v["group"] == group])
 
 
 def worse(before, after):
-    return [f"{GROUPS[g].lower()}: {LABELS[s].lower()} {before['groups'][g][s]} → {after['groups'][g][s]}"
-            for g in GROUPS for s in SEVERITIES if after["groups"][g][s] > before["groups"][g][s]]
+    labels = {"critical": "críticas", "high": "altas"}
+    return [f"{GROUPS[g].lower()}: {labels[s]} {group_count(before, g)[s]} → {group_count(after, g)[s]}"
+            for g in GROUPS for s in SEVERITIES if group_count(after, g)[s] > group_count(before, g)[s]]
 
 
-def section(path, image, before, after, verdict, baseline=True):
-    lines = [f"### `{path}`: {verdict}", ""]
+def section(result, limit, collapsed):
+    path, image, before, after, verdict, baseline = result
+    lines = [f"- `{path}`: **{verdict}**"]
     if after is None:
         return lines
-    before = before or {"groups": {name: Counter() for name in GROUPS}}
-    lines += ["| Origen | Críticas (antes → PR) | Altas (antes → PR) |", "| --- | --- | --- |"]
+    before = before or EMPTY
+    lines += ["", "| Origen | Críticas (antes → PR) | Altas (antes → PR) |", "| --- | --- | --- |"]
     for group, label in GROUPS.items():
         if group == "base" and image:
             label = f"{label} `{image}`"
-        cells = [f"{before['groups'][group][s] if baseline else 'sin dato'} → {after['groups'][group][s]}"
-                 for s in SEVERITIES]
+        old, new = group_count(before, group), group_count(after, group)
+        cells = [f"{old[s] if baseline else 'sin dato'} → {new[s]}" for s in SEVERITIES]
         lines.append(f"| {label} | {cells[0]} | {cells[1]} |")
     if not after["classified"]:
         lines += ["", "No se pudo separar la imagen base; todo se cuenta como layers del Dockerfile."]
-    if after["per_layer"]:
-        lines += ["", "Layers del PR que aportan vulnerabilidades:", "",
-                  "| Instrucción | Críticas | Altas |", "| --- | --- | --- |"]
-        lines += [f"| `{name}` | {count['critical']} | {count['high']} |" for name, count in after["per_layer"].items()]
+    if baseline:
+        lines += new_vulns([v for key, v in after["vulns"].items() if key not in before["vulns"]], limit, collapsed)
     return lines + [""]
 
 
@@ -126,18 +139,18 @@ def main():
     base_sha = os.environ.get("BASE_SHA", "")
     dockerfiles = [p for p in git("ls-files").stdout.splitlines() if is_dockerfile(p)]
     changed = set(git("diff", "--name-only", base_sha, "HEAD").stdout.splitlines()) if base_sha else None
-    lines, failed, base_dir = ["## Trivy: imagen construida por layer", ""], False, None
+    results, failed, base_dir = [], False, None
 
     for index, path in enumerate(dockerfiles):
         context = os.path.dirname(path) or "."
         if changed is not None and not any(context == "." or f.startswith(context + "/") for f in changed):
-            lines += section(path, None, None, None, "pasa, el contexto de build no cambió")
+            results.append((path, None, None, None, "Pasa: el contexto de build no cambió", True))
             continue
 
         error = build(path, context, f"pr-scan-head-{index}")
         if error:
             print(f"::warning file={path}::No se pudo construir la imagen del PR: {error}")
-            lines += section(path, None, None, None, "omitido, no se pudo construir la imagen del PR")
+            results.append((path, None, None, None, "Omitido: no se pudo construir la imagen del PR", True))
             continue
         with open(path, encoding="utf-8", errors="replace") as handle:
             image = final_base_image(handle.read())
@@ -157,26 +170,30 @@ def main():
                                      base_layer_ids(final_base_image(old_dockerfile.stdout), f"pr-scan-base-from-{index}"))
         except (RuntimeError, subprocess.TimeoutExpired) as problem:
             print(f"::error file={path}::{problem}")
-            lines += section(path, None, None, None, "falla, error al escanear")
+            results.append((path, None, None, None, "Falla: error al escanear", True))
             failed = True
             continue
 
         if baseline_error:
             print(f"::warning file={path}::No se pudo construir la rama base: {baseline_error}")
-            lines += section(path, image, None, after, "informativo, no se pudo construir la rama base para comparar",
-                             baseline=False)
+            results.append((path, image, None, after,
+                            "Informativo: no se pudo construir la rama base para comparar", False))
             continue
-        regressions = worse(before or {"groups": {name: Counter() for name in GROUPS}}, after)
+        regressions = worse(before or EMPTY, after)
         if regressions:
             print(f"::error file={path}::El PR empeora la imagen ({'; '.join(regressions)})")
-            lines += section(path, image, before, after, "falla")
+            results.append((path, image, before, after, "Falla: " + "; ".join(regressions), True))
             failed = True
         else:
-            lines += section(path, image, before, after, "pasa")
+            results.append((path, image, before, after, "Pasa", True))
 
-    if not dockerfiles:
-        lines.append("El repo no tiene Dockerfiles; no hay nada que escanear.")
-    publish(lines)
+    def render(limit, collapsed):
+        lines = [line for result in results for line in section(result, limit, collapsed)]
+        return lines or ["El repo no tiene Dockerfiles; no hay nada que escanear."]
+
+    verdict = "falla" if failed else "pasa"
+    publish([f"## Imagen construida, por layer (Trivy): {verdict}", "", *render(SUMMARY_ROWS, True)])
+    emit_comment([f"### Imagen construida, por layer (Trivy): {verdict}", "", *render(COMMENT_ROWS, False)])
     return 1 if failed else 0
 
 
